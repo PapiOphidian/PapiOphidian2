@@ -56,7 +56,7 @@ const triggerMap = {
 			/steam/i,
 			/gift/i,
 			/(?:https?:\/\/)?discord\.gg\/\w+/,
-			/https?:\/\/t.me/,
+			/https?:\/\/t\.me\//,
 			/\[steam/i,
 			/(?:(?:i will)|(?:i[^l]?ll)) (?:(?:teach)|(?:help)(?: the first))? \d+/i
 		],
@@ -75,8 +75,7 @@ const triggerMap = {
 			if (!msg.guild_id) return
 
 			const timeoutAndReport = !timingOutSetIgnoreSpam.has(msg.author.id) || !!force
-			if (!timingOutSetIgnoreSpam.has(msg.author.id)) timingOutSetIgnoreSpam.add(msg.author.id)
-			setTimeout(() => timingOutSetIgnoreSpam.delete(msg.author.id), 10000)
+			markSpamming(msg.author.id)
 
 			/** @type {Array<Promise<any>>} */
 			const promises = [snow.channel.deleteMessage(msg.channel_id, msg.id, "scamming")]
@@ -193,6 +192,65 @@ const triggerMap = {
 }
 module.exports.triggerMap = triggerMap
 
+/** @param {{ member?: { roles: Array<string> } }} msg */
+const isScamExempt = msg => !!triggerMap.scams.ignoreRoles?.some(r => msg.member?.roles.includes(r))
+
+/** @type {Map<string, NodeJS.Timeout>} */
+const ignoreSpamTimers = new Map()
+/** @param {string} userID */
+function markSpamming(userID) {
+	timingOutSetIgnoreSpam.add(userID)
+	clearTimeout(ignoreSpamTimers.get(userID))
+	ignoreSpamTimers.set(userID, setTimeout(() => {
+		timingOutSetIgnoreSpam.delete(userID)
+		ignoreSpamTimers.delete(userID)
+	}, 10000))
+}
+
+/** @param {Array<import("discord-api-types/v10").APIEmbed>} embeds */
+const embedProxyURLs = embeds => embeds.flatMap(e => [e.image?.proxy_url, e.thumbnail?.proxy_url]).filter(/** @returns {u is string} */ u => u !== undefined)
+
+/**
+ * @param {import("discord-api-types/v10").APIUser} author
+ * @param {string} content
+ * @param {Array<unknown>} attachments only the length is used
+ */
+function makeUserIndexDeleteTimeout(author, content, attachments) {
+	if (userTimeoutSpamIndex.has(author.id)) clearTimeout(userTimeoutSpamIndex.get(author.id))
+	// How long it should take to re-type that same message. At 5 characters, someone at a reasonably fast typing speed
+	// could re-send it within 1 second. Sending multiple times within 1 second is copy paste spamming or scamming.
+	// 50 characters would be 10 seconds
+	const timeoutDuration = content.length && !attachments.length ? 0.2 * content.length * 1000 : 3000 * attachments.length
+	const timeout = setTimeout(() => {
+		userRecentMessages.delete(author.id)
+		for (const aid of userImageHashesIndex.get(author.id) ?? []) {
+			imageHashes.delete(aid)
+		}
+		userImageHashesIndex.delete(author.id)
+		userTimeoutSpamIndex.delete(author.id)
+	}, timeoutDuration)
+	userTimeoutSpamIndex.set(author.id, timeout)
+}
+
+/** @param {Array<{ name: string, ext: string | undefined, data: Buffer }>} files name should be the image hash if there is one */
+async function uploadOffendingImages(files) {
+	/** @type {{ files: Array<{ href: string }> }} */
+	const inPublicDeleted = await fetch(`${config.copyparty_base_url}/public/automod_delete?ls&pw=${encodeURIComponent(config.copyparty_password)}`).then(d => d.json()).catch(() => ({ files: [] }))
+	// prevent multi uploads
+	const notAlreadyUploaded = files.filter(f => !inPublicDeleted.files.some(i => i.href.startsWith(f.name)))
+	if (!notAlreadyUploaded.length) return
+	await Promise.all(
+		notAlreadyUploaded.map(f =>
+			fetch(`${config.copyparty_base_url}/public/automod_delete/${f.name}.${f.ext}?pw=${encodeURIComponent(config.copyparty_password)}&life=86400`, { // file lifetime of 1 day
+				method: "put",
+				// @ts-expect-error IT WORKS AS A BUFFER
+				body: new Blob([f.data])
+			})
+		)
+	).catch(console.error)
+	console.log("uploaded files of likely scamming")
+}
+
 sync.addTemporaryListener(snow.requestHandler, "requestError", (_reqID, info) => console.error(info, info.request.data))
 sync.addTemporaryListener(snow.requestHandler, "rateLimit", console.error)
 sync.addTemporaryListener(
@@ -216,26 +274,9 @@ sync.addTemporaryListener(
 				if (timingOutSetIgnoreSpam.has(data.d.author.id)) return snow.channel.deleteMessage(data.d.channel_id, data.d.id, "Likely spam scamming").catch(() => void 0)
 				if (utils.checkTriggers(data.d, triggerMap)) return
 				if (await utils.checkCrashLog(data.d)) return
+				if (isScamExempt(data.d)) break
 
-				const makeTimeout = () => {
-					if (userTimeoutSpamIndex.has(data.d.author.id)) clearTimeout(userTimeoutSpamIndex.get(data.d.author.id))
-					// How long it should take to re-type that same message. At 5 characters, someone at a reasonably fast typing speed
-					// could re-send it within 1 second. Sending multiple times within 1 second is copy paste spamming or scamming.
-					// 50 characters would be 10 seconds
-					const timeoutDuration = data.d.content.length && !data.d.attachments.length ? 0.2 * data.d.content.length * 1000 : 3000 * data.d.attachments.length
-					const timeout = setTimeout(() => {
-						userRecentMessages.delete(data.d.author.id)
-						for (const aid of userImageHashesIndex.get(data.d.author.id) ?? []) {
-							userImageHashesIndex.delete(aid)
-						}
-						userImageHashesIndex.delete(data.d.author.id)
-					}, timeoutDuration)
-					userTimeoutSpamIndex.set(data.d.author.id, timeout)
-				}
-
-				let deleted = false
-
-				const previousMessageIDs = userRecentMessages.get(data.d.author.id) ?? [] // spamming accross channels scam detection
+				const previousMessageIDs = userRecentMessages.get(data.d.author.id) ?? [] // spamming across channels scam detection
 				userRecentMessages.set(data.d.author.id, previousMessageIDs)
 
 				/** @type {Array<{ info: import("discord-api-types/v10").APIAttachment, data: Buffer }>} */
@@ -249,7 +290,7 @@ sync.addTemporaryListener(
 					const existingHashes = userImageHashesIndex.get(data.d.author.id) ?? []
 					userImageHashesIndex.set(data.d.author.id, existingHashes)
 
-					if (userTimeoutSpamIndex.has(data.d.author.id)) makeTimeout()
+					if (userTimeoutSpamIndex.has(data.d.author.id)) makeUserIndexDeleteTimeout(data.d.author, data.d.content, data.d.attachments)
 
 					/** @type {Array<{ id: string, hash: string }>} */
 					let hashed
@@ -283,36 +324,20 @@ sync.addTemporaryListener(
 					.filter(msg =>
 						msg.content === data.d.content &&
 						msg.attachments.length === data.d.attachments.length &&
-						// images that have a leven distance of <= 12 are similar enough
-						msg.attachments.every(a => data.d.attachments.some(a2 => leven(imageHashes.get(a.id) ?? "", imageHashes.get(a2.id) ?? "") <= 12)) // order doesnt matter
+						msg.attachments.every(a => data.d.attachments.some(a2 => { // order doesnt matter
+							const h1 = imageHashes.get(a.id), h2 = imageHashes.get(a2.id)
+							// videos, other files and failed hashes have no hash. Compare those by size instead
+							return h1 && h2 ? leven(h1, h2) <= 4 : a.size === a2.size
+						}))
 					)
 
-				if (!previousMessageIDs.length) makeTimeout()
+				if (!previousMessageIDs.length) makeUserIndexDeleteTimeout(data.d.author, data.d.content, data.d.attachments)
 
 				previousMessageIDs.push(data.d.id)
 
 				if (previousMessagesIncludesThisMessage.length || bannedHashes.hashes.some(h => downloaded.some(d => h === imageHashes.get(d.info.id)))) {
-					if (!timingOutSetIgnoreSpam.has(data.d.author.id)) timingOutSetIgnoreSpam.add(data.d.author.id)
-					setTimeout(() => timingOutSetIgnoreSpam.delete(data.d.author.id), 10000)
-					if (downloaded.length) {
-						/** @type {{ files: Array<{ href: string }> }} */
-						const inPublicDeleted = await fetch(`${config.copyparty_base_url}/public/automod_delete?ls&pw=${encodeURIComponent(config.copyparty_password)}`).then(d => d.json()).catch(() => ({ files: [] }))
-						// prevent multi uploads
-						const notAlreadyUploaded = downloaded.filter(d => !inPublicDeleted.files.some(i => i.href.startsWith(imageHashes.get(d.info.id) ?? d.info.id)))
-						if (notAlreadyUploaded.length) {
-							await Promise.all(
-								notAlreadyUploaded.map(d =>
-									fetch(`${config.copyparty_base_url}/public/automod_delete/${imageHashes.get(d.info.id) ?? d.info.id}.${d.info.content_type?.replace("image/", "")}?pw=${encodeURIComponent(config.copyparty_password)}&life=86400`, { // file lifetime of 1 day
-										method: "put",
-										// @ts-expect-error IT WORKS AS A BUFFER
-										body: new Blob([d.data])
-									})
-								)
-							).catch(console.error);
-							console.log("uploaded files of likely scamming")
-						}
-					}
-					deleted = true
+					markSpamming(data.d.author.id)
+					if (downloaded.length) await uploadOffendingImages(downloaded.map(d => ({ name: imageHashes.get(d.info.id) ?? d.info.id, ext: d.info.content_type?.replace("image/", ""), data: d.data })))
 					triggerMap["scams"].trigger(data.d, true)
 					for (const msg of previousMessagesIncludesThisMessage) {
 						snow.channel.deleteMessage(msg.channel_id, msg.id, "Likely spam scamming").catch(() => void 0)
@@ -320,13 +345,53 @@ sync.addTemporaryListener(
 					return
 				}
 
-				if (timingOutSetIgnoreSpam.has(data.d.author.id) && !deleted) return snow.channel.deleteMessage(data.d.channel_id, data.d.id, "Likely spam scamming").catch(() => void 0)
+				if (timingOutSetIgnoreSpam.has(data.d.author.id)) return snow.channel.deleteMessage(data.d.channel_id, data.d.id, "Likely spam scamming").catch(() => void 0)
 
 				break
 			}
 
 			case "MESSAGE_UPDATE": {
 				starboardMessageHandler("update", data.d).catch(() => void 0)
+				/** @type {import("discord-api-types/v10").APIMessage | null} */
+				const previousMessageData = utils.getCachedObject("message", data.d.id)
+				if (!previousMessageData) return // only non bot messages from the last hour are cached
+				const alreadyScanned = new Set(embedProxyURLs(previousMessageData.embeds))
+				previousMessageData.content = data.d.content
+				previousMessageData.embeds = data.d.embeds
+
+				// scammers send something harmless and then edit the scam in
+				if (utils.checkTriggers(data.d, { scams: triggerMap.scams })) return
+				if (isScamExempt(data.d)) break
+
+				// Only ever fetch Discord's proxied copy. Following the original link hands the bot's IP to the scammer
+				const proxyURLs = [...new Set(embedProxyURLs(data.d.embeds))].filter(u => !alreadyScanned.has(u))
+				if (!proxyURLs.length) break
+
+				/** @type {Array<{ url: string, ext: string | undefined, data: Buffer, hash: string }>} */
+				let downloaded
+				try {
+					downloaded = await Promise.all(
+						proxyURLs.map(u => fetch(u)
+							.then(async r => ({ url: u, ext: r.headers.get("content-type")?.replace("image/", ""), data: Buffer.from(await r.arrayBuffer()) }))
+							.then(async d => ({ ...d, hash: await hash(d.data) })))
+					)
+				} catch {
+					console.error("There was an error either downloading or hashing embed images. Not retrying")
+					break
+				}
+
+				if (!downloaded.some(d => bannedHashes.hashes.includes(d.hash))) break
+
+				const existingHashes = userImageHashesIndex.get(data.d.author.id) ?? []
+				userImageHashesIndex.set(data.d.author.id, existingHashes)
+				for (const d of downloaded) {
+					existingHashes.push(d.url)
+					imageHashes.set(d.url, d.hash)
+				}
+				makeUserIndexDeleteTimeout(data.d.author, data.d.content, downloaded)
+
+				await uploadOffendingImages(downloaded.map(d => ({ name: d.hash, ext: d.ext, data: d.data })))
+				triggerMap["scams"].trigger(data.d, true)
 				break
 			}
 
@@ -465,26 +530,33 @@ async function starboardMessageHandler(mode, data) {
 		else embed[key] = { url: embeddedContentToUse }
 	}*/
 
+	deferedChanges.add(messageID) // added before any await so 2 reactions at once can't both create a post
 	/** @type {DBStarboardMap | undefined} */
-	const existingPost = await db.get("SELECT * FROM starboard_map WHERE message_id =?", [messageID])
+	let existingPost
+	try {
+		existingPost = await db.get("SELECT * FROM starboard_map WHERE message_id =?", [messageID])
+		if (!existingPost) {
+			const instantPromote = mode === "add" && !!sb.instant_promote_role_ids?.split(",").find(r => add.member?.roles.includes(r))
+			if (reaction.count >= sb.min || instantPromote) {
+				components.unshift({ type: ComponentType.TextDisplay, content: utils.replace(starboardContentFormat, { "emoji": sb.emoji, "reactions": reaction.count, "jump": `https://discord.com/channels/${guildID}/${channelID}/${messageID}` }) })
+				const result = await snow.channel.createMessage(sb.channel_id, { flags: MessageFlags.IsComponentsV2, components, allowed_mentions: { parse: [] } })
+				await db.all("INSERT INTO starboard_map (message_id, sb_message_id) VALUES (?, ?)", [message.id, result.id]).catch(() => void 0)
+			}
+		}
+	} finally {
+		if (!existingPost) deferedChanges.delete(messageID)
+	}
 
 	if (existingPost) {
-		deferedChanges.add(messageID)
+		const post = existingPost
 		setTimeout(() => {
 			const reactionUpToDate = message.reactions?.find(r => r.emoji.name === sb.emoji)
 			if (reactionUpToDate) {
 				components.unshift({ type: ComponentType.TextDisplay, content: utils.replace(starboardContentFormat, { "emoji": sb.emoji, "reactions": reactionUpToDate.count, "jump": `https://discord.com/channels/${guildID}/${channelID}/${messageID}` }) })
-				snow.channel.editMessage(sb.channel_id, existingPost.sb_message_id, { content: null, embeds: [], flags: MessageFlags.IsComponentsV2, components, allowed_mentions: { parse: [] } }).catch(() => void 0)
+				snow.channel.editMessage(sb.channel_id, post.sb_message_id, { content: null, embeds: [], flags: MessageFlags.IsComponentsV2, components, allowed_mentions: { parse: [] } }).catch(() => void 0)
 			}
 			deferedChanges.delete(messageID)
 		}, 5000)
-	} else {
-		const instantPromote = !!sb.instant_promote_role_ids?.split(",").find(r => add.member?.roles.includes(r))
-		if (reaction.count >= sb.min || instantPromote) {
-			components.unshift({ type: ComponentType.TextDisplay, content: utils.replace(starboardContentFormat, { "emoji": sb.emoji, "reactions": reaction.count, "jump": `https://discord.com/channels/${guildID}/${channelID}/${messageID}` }) })
-			const result = await snow.channel.createMessage(sb.channel_id, { flags: MessageFlags.IsComponentsV2, components, allowed_mentions: { parse: [] } })
-			db.all("INSERT INTO starboard_map (message_id, sb_message_id) VALUES (?, ?)", [message.id, result.id]).catch(() => void 0)
-		}
 	}
 }
 

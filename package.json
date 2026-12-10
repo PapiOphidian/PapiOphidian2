@@ -19,6 +19,6 @@
     "wetf": "^1.0.0"
   },
   "resolutions": {
-    "discord-api-types": "0.38.58"
+    "discord-api-types": "0.38.62"
   }
 }

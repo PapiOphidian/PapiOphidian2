@@ -59,7 +59,7 @@ module.exports.checkTriggers = checkTriggers
 const crashLogTypes = [".txt", ".log"]
 /** @param {import("discord-api-types/v10").GatewayMessageCreateDispatchData} msg */
 async function checkCrashLog(msg) {
-	if (crashLogTypes.some(type => msg.attachments[0]?.filename.endsWith(type))) {
+	if (crashLogTypes.some(type => msg.attachments[0]?.filename.endsWith(type)) && msg.attachments[0].size <= 1024 * 1024 * 5) {
 		const attachment = await fetch(msg.attachments[0].url).then(r => r.text()).catch(() => "")
 		const onAttachment = performCrashCheckOn(attachment)
 		if (onAttachment.length) {
@@ -163,7 +163,7 @@ async function sendCrashLogBreakdown(msg, log, errors) {
 	}
 
 	const modsString = modsInfo.mods.length
-		? `${modsInfo.mods.slice(0, indexReachingMods).map(m => m.version === defaultVersionPlaceholder ? m.modid : `${m.modid}@${m.version}`).join(", ")}${indexReachingMods === -1 ? "" : ` and ${modsInfo.mods.length - (indexReachingMods + 1)} others`}`
+		? `${modsInfo.mods.slice(0, indexReachingMods === -1 ? undefined : indexReachingMods).map(m => m.version === defaultVersionPlaceholder ? m.modid : `${m.modid}@${m.version}`).join(", ")}${indexReachingMods === -1 ? "" : ` and ${modsInfo.mods.length - indexReachingMods} others`}`
 		: "Unknown"
 
 	const physModFound = modsInfo.mods.find(m => m.modid === "physicsmod" || m.modid.startsWith("physics-mod"))
@@ -270,7 +270,7 @@ function getModList(log) {
 			else return mods[i].modid.endsWith(toMatch)
 		})
 		if (shouldPrune) {
-			mods.splice(i, 1)
+			mods.splice(i--, 1)
 			pruned++
 		}
 	}

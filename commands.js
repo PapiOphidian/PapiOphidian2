@@ -8,6 +8,15 @@ const { commands, snow, sync } = passthrough
 /** @type {import("./events")} */
 const events = sync.require("./events")
 
+/** @param {import("./packages/commands").ContextMenuCommand} cmd */
+function denyIfNotStaff(cmd) {
+	if (cmd.member?.roles.find(r => events.physModGoodRoles.includes(r))) return false
+	snow.interaction.editOriginalInteractionResponse(cmd.application_id, cmd.token, {
+		content: "You don't have permissions to use this command"
+	}).catch(() => void 0)
+	return true
+}
+
 commands.assign([
 	{
 		name: "trigger-get-pro",
@@ -17,12 +26,7 @@ commands.assign([
 		guild_ids: [events.physModGuildID],
 		/** @param {import("./packages/commands").ContextMenuCommand} cmd */
 		async process(cmd) {
-			if (!cmd.member?.roles.find(r => events.physModGoodRoles.includes(r))) {
-				snow.interaction.editOriginalInteractionResponse(cmd.application_id, cmd.token, {
-					content: "You don't have permissions to use this command"
-				}).catch(() => void 0)
-				return
-			}
+			if (denyIfNotStaff(cmd)) return
 			await snow.interaction.deleteOriginalInteractionResponse(cmd.application_id, cmd.token)
 			const message = cmd.data.messages.get(cmd.target)
 			if (!message) throw new Error("PANICK!")
@@ -42,6 +46,7 @@ commands.assign([
 		guild_ids: [events.physModGuildID],
 		/** @param {import("./packages/commands").ContextMenuCommand} cmd */
 		async process(cmd) {
+			if (denyIfNotStaff(cmd)) return
 			await snow.interaction.deleteOriginalInteractionResponse(cmd.application_id, cmd.token)
 			const message = cmd.data.messages.get(cmd.target)
 			if (!message) throw new Error("PANICK!")
@@ -79,6 +84,7 @@ commands.assign([
 		guild_ids: [events.physModGuildID],
 		/** @param {import("./packages/commands").ContextMenuCommand} cmd */
 		async process(cmd) {
+			if (denyIfNotStaff(cmd)) return
 			await snow.interaction.deleteOriginalInteractionResponse(cmd.application_id, cmd.token)
 			const message = cmd.data.messages.get(cmd.target)
 			if (!message) throw new Error("PANICK!")
@@ -100,6 +106,7 @@ commands.assign([
 		guild_ids: [events.physModGuildID],
 		/** @param {import("./packages/commands").ContextMenuCommand} cmd */
 		async process(cmd) {
+			if (denyIfNotStaff(cmd)) return
 			await snow.interaction.deleteOriginalInteractionResponse(cmd.application_id, cmd.token)
 			const message = cmd.data.messages.get(cmd.target)
 			if (!message) throw new Error("PANICK!")
