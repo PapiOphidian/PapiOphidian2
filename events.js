@@ -11,7 +11,7 @@ const { default: leven } = require("leven")
 
 const passthrough = require("./passthrough")
 
-const { sync, snow, cloud, db, timingOutSetIgnoreSpam, userRecentMessages, imageHashes, userImageHashesIndex, config, userTimeoutSpamIndex } = passthrough
+const { sync, snow, cloud, db, caches,timingOutSetIgnoreSpam, userRecentMessages, imageHashes, userImageHashesIndex, config, userTimeoutSpamIndex } = passthrough
 
 /** @type {typeof import("./utils")} */
 const utils = sync.require("./utils")
@@ -214,16 +214,35 @@ const isHashableImage = a => !!a.content_type && imageMimes.has(a.content_type) 
 const embedProxyURLs = embeds => embeds.flatMap(e => [e.image?.proxy_url, e.thumbnail?.proxy_url]).filter(/** @returns {u is string} */ u => u !== undefined)
 
 /**
+ * How long it should take to re-type that same message. At 5 characters, someone at a reasonably fast typing speed
+ * could re-send it within 1 second. Sending multiple times within 1 second is copy paste spamming or scamming.
+ * 50 characters would be 10 seconds
+ * @param {string} content
+ * @param {number} attachmentCount
+ */
+const retypeDuration = (content, attachmentCount) => content.length && !attachmentCount ? 0.2 * content.length * 1000 : 3000 * attachmentCount
+
+/**
+ * @param {Pick<import("discord-api-types/v10").APIMessage, "content" | "attachments">} a
+ * @param {Pick<import("discord-api-types/v10").APIMessage, "content" | "attachments">} b
+ */
+function isSameMessage(a, b) {
+	return a.content === b.content &&
+		a.attachments.length === b.attachments.length &&
+		a.attachments.every(a1 => b.attachments.some(a2 => { // order doesnt matter
+			const h1 = imageHashes.get(a1.id), h2 = imageHashes.get(a2.id)
+			// videos, other files and failed hashes have no hash. Compare those by size instead
+			return h1 && h2 ? leven(h1, h2) <= 4 : a1.size === a2.size
+		}))
+}
+
+/**
  * @param {import("discord-api-types/v10").APIUser} author
  * @param {string} content
  * @param {Array<unknown>} attachments only the length is used
  */
 function makeUserIndexDeleteTimeout(author, content, attachments) {
 	if (userTimeoutSpamIndex.has(author.id)) clearTimeout(userTimeoutSpamIndex.get(author.id))
-	// How long it should take to re-type that same message. At 5 characters, someone at a reasonably fast typing speed
-	// could re-send it within 1 second. Sending multiple times within 1 second is copy paste spamming or scamming.
-	// 50 characters would be 10 seconds
-	const timeoutDuration = content.length && !attachments.length ? 0.2 * content.length * 1000 : 3000 * attachments.length
 	const timeout = setTimeout(() => {
 		userRecentMessages.delete(author.id)
 		for (const aid of userImageHashesIndex.get(author.id) ?? []) {
@@ -231,7 +250,7 @@ function makeUserIndexDeleteTimeout(author, content, attachments) {
 		}
 		userImageHashesIndex.delete(author.id)
 		userTimeoutSpamIndex.delete(author.id)
-	}, timeoutDuration)
+	}, retypeDuration(content, attachments.length))
 	userTimeoutSpamIndex.set(author.id, timeout)
 }
 
@@ -324,15 +343,7 @@ sync.addTemporaryListener(
 						return m
 					})
 					.filter(m => !!m)
-					.filter(msg =>
-						msg.content === data.d.content &&
-						msg.attachments.length === data.d.attachments.length &&
-						msg.attachments.every(a => data.d.attachments.some(a2 => { // order doesnt matter
-							const h1 = imageHashes.get(a.id), h2 = imageHashes.get(a2.id)
-							// videos, other files and failed hashes have no hash. Compare those by size instead
-							return h1 && h2 ? leven(h1, h2) <= 4 : a.size === a2.size
-						}))
-					)
+					.filter(m => isSameMessage(m, data.d))
 
 				if (!previousMessageIDs.length) makeUserIndexDeleteTimeout(data.d.author, data.d.content, data.d.attachments)
 
@@ -364,6 +375,7 @@ sync.addTemporaryListener(
 				previousMessageData.content = data.d.content
 				previousMessageData.embeds = data.d.embeds
 				previousMessageData.attachments = data.d.attachments
+				previousMessageData.edited_timestamp = data.d.edited_timestamp
 
 				// scammers send something harmless and then edit the scam in
 				if (utils.checkTriggers(data.d, { scams: triggerMap.scams })) return
@@ -374,10 +386,9 @@ sync.addTemporaryListener(
 					...data.d.attachments.filter(a => !scannedAttachmentIDs.has(a.id) && isHashableImage(a)).map(a => a.url),
 					...new Set(embedProxyURLs(data.d.embeds).filter(u => !scannedEmbedURLs.has(u)))
 				]
-				if (!imageURLs.length) break
 
 				/** @type {Array<{ url: string, ext: string | undefined, data: Buffer, hash: string }>} */
-				let downloaded
+				let downloaded = []
 				try {
 					downloaded = await Promise.all(
 						imageURLs.map(u => fetch(u)
@@ -386,10 +397,24 @@ sync.addTemporaryListener(
 					)
 				} catch {
 					console.error("There was an error either downloading or hashing edited in images. Not retrying")
-					break
 				}
 
-				if (!downloaded.some(d => bannedHashes.hashes.includes(d.hash))) break
+				// Messages by the same user that became the same as this one within the retype window. Catches editing many messages into the same scam.
+				// edited_timestamp is null when Discord only resolved embeds, which isn't the user doing anything
+				/** @type {Array<import("discord-api-types/v10").APIMessage>} */
+				const sameMessages = []
+				if (data.d.edited_timestamp) {
+					const editedAt = Date.parse(data.d.edited_timestamp)
+					const window = retypeDuration(data.d.content, data.d.attachments.length)
+					/** @type {Map<string, import("discord-api-types/v10").APIMessage>} */
+					const cachedMessages = caches["message"] ?? new Map()
+					for (const m of cachedMessages.values()) {
+						if (m.id !== data.d.id && m.author.id === data.d.author.id && Math.abs(editedAt - Date.parse(m.edited_timestamp ?? m.timestamp)) < window && isSameMessage(m, data.d)) sameMessages.push(m)
+					}
+				}
+
+				if (!sameMessages.length && !downloaded.some(d => bannedHashes.hashes.includes(d.hash))) break
+				markSpamming(data.d.author.id)
 
 				const existingHashes = userImageHashesIndex.get(data.d.author.id) ?? []
 				userImageHashesIndex.set(data.d.author.id, existingHashes)
@@ -399,8 +424,11 @@ sync.addTemporaryListener(
 				}
 				makeUserIndexDeleteTimeout(data.d.author, data.d.content, downloaded)
 
-				await uploadOffendingImages(downloaded.map(d => ({ name: d.hash, ext: d.ext, data: d.data })))
+				if (downloaded.length) await uploadOffendingImages(downloaded.map(d => ({ name: d.hash, ext: d.ext, data: d.data })))
 				triggerMap["scams"].trigger(data.d, true)
+				for (const m of sameMessages) {
+					snow.channel.deleteMessage(m.channel_id, m.id, "Likely spam scamming").catch(() => void 0)
+				}
 				break
 			}
 
