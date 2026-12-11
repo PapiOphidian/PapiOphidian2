@@ -207,6 +207,9 @@ function markSpamming(userID) {
 	}, 10000))
 }
 
+/** @param {import("discord-api-types/v10").APIAttachment} a */
+const isHashableImage = a => !!a.content_type && imageMimes.has(a.content_type) && a.size <= 1024 * 1024 * 50 // only download up to 50MB images
+
 /** @param {Array<import("discord-api-types/v10").APIEmbed>} embeds */
 const embedProxyURLs = embeds => embeds.flatMap(e => [e.image?.proxy_url, e.thumbnail?.proxy_url]).filter(/** @returns {u is string} */ u => u !== undefined)
 
@@ -286,7 +289,7 @@ sync.addTemporaryListener(
 					const before = Date.now()
 					const notRecognized = data.d.attachments.filter(a => a.content_type && !imageMimes.has(a.content_type) && !videoMimes.has(a.content_type))
 					if (notRecognized.length) console.log(`Message contains file types not recognized: ${notRecognized.map(a => a.content_type).join(", ")}`)
-					const images = data.d.attachments.filter(a => a.content_type && imageMimes.has(a.content_type) && a.size <= 1024 * 1024 * 50) // only download up to 50MB images
+					const images = data.d.attachments.filter(a => isHashableImage(a))
 					const existingHashes = userImageHashesIndex.get(data.d.author.id) ?? []
 					userImageHashesIndex.set(data.d.author.id, existingHashes)
 
@@ -355,28 +358,34 @@ sync.addTemporaryListener(
 				/** @type {import("discord-api-types/v10").APIMessage | null} */
 				const previousMessageData = utils.getCachedObject("message", data.d.id)
 				if (!previousMessageData) return // only non bot messages from the last hour are cached
-				const alreadyScanned = new Set(embedProxyURLs(previousMessageData.embeds))
+				const scannedEmbedURLs = new Set(embedProxyURLs(previousMessageData.embeds))
+				// attachment urls are signed and can change between events, so go by id
+				const scannedAttachmentIDs = new Set(previousMessageData.attachments.map(a => a.id))
 				previousMessageData.content = data.d.content
 				previousMessageData.embeds = data.d.embeds
+				previousMessageData.attachments = data.d.attachments
 
 				// scammers send something harmless and then edit the scam in
 				if (utils.checkTriggers(data.d, { scams: triggerMap.scams })) return
 				if (isScamExempt(data.d)) break
 
-				// Only ever fetch Discord's proxied copy. Following the original link hands the bot's IP to the scammer
-				const proxyURLs = [...new Set(embedProxyURLs(data.d.embeds))].filter(u => !alreadyScanned.has(u))
-				if (!proxyURLs.length) break
+				// Attachments are on Discord's cdn and embeds go through Discord's proxy. Never follow the original link as that hands the bot's IP to the scammer
+				const imageURLs = [
+					...data.d.attachments.filter(a => !scannedAttachmentIDs.has(a.id) && isHashableImage(a)).map(a => a.url),
+					...new Set(embedProxyURLs(data.d.embeds).filter(u => !scannedEmbedURLs.has(u)))
+				]
+				if (!imageURLs.length) break
 
 				/** @type {Array<{ url: string, ext: string | undefined, data: Buffer, hash: string }>} */
 				let downloaded
 				try {
 					downloaded = await Promise.all(
-						proxyURLs.map(u => fetch(u)
+						imageURLs.map(u => fetch(u)
 							.then(async r => ({ url: u, ext: r.headers.get("content-type")?.replace("image/", ""), data: Buffer.from(await r.arrayBuffer()) }))
 							.then(async d => ({ ...d, hash: await hash(d.data) })))
 					)
 				} catch {
-					console.error("There was an error either downloading or hashing embed images. Not retrying")
+					console.error("There was an error either downloading or hashing edited in images. Not retrying")
 					break
 				}
 
