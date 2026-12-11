@@ -212,6 +212,9 @@ const isHashableImage = a => !!a.content_type && imageMimes.has(a.content_type) 
 
 /** @param {Array<import("discord-api-types/v10").APIEmbed>} embeds */
 const embedProxyURLs = embeds => embeds.flatMap(e => [e.image?.proxy_url, e.thumbnail?.proxy_url]).filter(/** @returns {u is string} */ u => u !== undefined)
+// re-encodes, resizes and slight crops shift a few chars of a perceptual hash
+/** @param {string | undefined} h */
+const isBannedHash = h => !!h && bannedHashes.hashes.some(b => leven(b, h) <= 4)
 
 /**
  * How long it should take to re-type that same message. At 5 characters, someone at a reasonably fast typing speed
@@ -301,7 +304,7 @@ sync.addTemporaryListener(
 				const previousMessageIDs = userRecentMessages.get(data.d.author.id) ?? [] // spamming across channels scam detection
 				userRecentMessages.set(data.d.author.id, previousMessageIDs)
 
-				/** @type {Array<{ info: import("discord-api-types/v10").APIAttachment, data: Buffer }>} */
+				/** @type {Array<{ info: import("discord-api-types/v10").APIAttachment, data: Buffer, hash: string }>} */
 				let downloaded = []
 
 				if (data.d.attachments.length) {
@@ -314,26 +317,22 @@ sync.addTemporaryListener(
 
 					if (userTimeoutSpamIndex.has(data.d.author.id)) makeUserIndexDeleteTimeout(data.d.author, data.d.content, data.d.attachments)
 
-					/** @type {Array<{ id: string, hash: string }>} */
-					let hashed
-					try {
-						downloaded = await Promise.all(
-							images.map(i => fetch(i.url)
-								.then(r => r.arrayBuffer())
-								.then(b => ({ info: i, data: Buffer.from(b) })))
-						)
-						hashed = await Promise.all(
-							downloaded.map(d => hash(d.data).then(h => ({ id: d.info.id, hash: h })))
-						)
-					} catch {
-						console.error("There was an error either downloading or hashing the images. Not retrying")
-						hashed = []
+					// allSettled so one broken image can't hide the rest
+					const results = await Promise.allSettled(
+						images.map(i => fetch(i.url)
+							.then(r => r.arrayBuffer())
+							.then(async b => {
+								const data = Buffer.from(b)
+								return { info: i, data, hash: await hash(data) }
+							}))
+					)
+					downloaded = results.flatMap(r => r.status === "fulfilled" ? [r.value] : [])
+					if (downloaded.length < images.length) console.error(`${images.length - downloaded.length} image(s) failed to download or hash. Not retrying`)
+					for (const d of downloaded) {
+						existingHashes.push(d.info.id)
+						imageHashes.set(d.info.id, d.hash)
 					}
-					for (const info of hashed) {
-						existingHashes.push(info.id)
-						imageHashes.set(info.id, info.hash)
-					}
-					if (hashed.length) console.log(`${images.length} image(s) took ${Date.now() - before}ms to hash\n${hashed.map(h => h.hash).join("\n")}`)
+					if (downloaded.length) console.log(`${images.length} image(s) took ${Date.now() - before}ms to hash\n${downloaded.map(d => d.hash).join("\n")}`)
 				}
 
 				const previousMessagesIncludesThisMessage = previousMessageIDs
@@ -349,9 +348,9 @@ sync.addTemporaryListener(
 
 				previousMessageIDs.push(data.d.id)
 
-				if (previousMessagesIncludesThisMessage.length || bannedHashes.hashes.some(h => downloaded.some(d => h === imageHashes.get(d.info.id)))) {
+				if (previousMessagesIncludesThisMessage.length || downloaded.some(d => isBannedHash(d.hash))) {
 					markSpamming(data.d.author.id)
-					if (downloaded.length) await uploadOffendingImages(downloaded.map(d => ({ name: imageHashes.get(d.info.id) ?? d.info.id, ext: d.info.content_type?.replace("image/", ""), data: d.data })))
+					if (downloaded.length) await uploadOffendingImages(downloaded.map(d => ({ name: d.hash, ext: d.info.content_type?.replace("image/", ""), data: d.data })))
 					triggerMap["scams"].trigger(data.d, true)
 					for (const msg of previousMessagesIncludesThisMessage) {
 						snow.channel.deleteMessage(msg.channel_id, msg.id, "Likely spam scamming").catch(() => void 0)
@@ -387,17 +386,13 @@ sync.addTemporaryListener(
 					...new Set(embedProxyURLs(data.d.embeds).filter(u => !scannedEmbedURLs.has(u)))
 				]
 
-				/** @type {Array<{ url: string, ext: string | undefined, data: Buffer, hash: string }>} */
-				let downloaded = []
-				try {
-					downloaded = await Promise.all(
-						imageURLs.map(u => fetch(u)
-							.then(async r => ({ url: u, ext: r.headers.get("content-type")?.replace("image/", ""), data: Buffer.from(await r.arrayBuffer()) }))
-							.then(async d => ({ ...d, hash: await hash(d.data) })))
-					)
-				} catch {
-					console.error("There was an error either downloading or hashing edited in images. Not retrying")
-				}
+				const results = await Promise.allSettled(
+					imageURLs.map(u => fetch(u)
+						.then(async r => ({ url: u, ext: r.headers.get("content-type")?.replace("image/", ""), data: Buffer.from(await r.arrayBuffer()) }))
+						.then(async d => ({ ...d, hash: await hash(d.data) })))
+				)
+				const downloaded = results.flatMap(r => r.status === "fulfilled" ? [r.value] : [])
+				if (downloaded.length < imageURLs.length) console.error(`${imageURLs.length - downloaded.length} edited in image(s) failed to download or hash. Not retrying`)
 
 				// Messages by the same user that became the same as this one within the retype window. Catches editing many messages into the same scam.
 				// edited_timestamp is null when Discord only resolved embeds, which isn't the user doing anything
@@ -413,7 +408,7 @@ sync.addTemporaryListener(
 					}
 				}
 
-				if (!sameMessages.length && !downloaded.some(d => bannedHashes.hashes.includes(d.hash))) break
+				if (!sameMessages.length && !downloaded.some(d => isBannedHash(d.hash))) break
 				markSpamming(data.d.author.id)
 
 				const existingHashes = userImageHashesIndex.get(data.d.author.id) ?? []
